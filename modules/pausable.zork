@@ -1,0 +1,78 @@
+import std::access
+
+contract PausableToken
+  version 1
+
+  entity PauseConfig
+    owner: Address
+    pending_owner: Address
+    guardian: Address
+    paused: Bool = false
+
+  entity PauseLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+
+  event OwnerProposed(next_owner: Address)
+  event OwnerAccepted(new_owner: Address)
+  event GuardianRotated(new_guardian: Address)
+  event Paused(by: Address)
+  event Unpaused(by: Address)
+  event Transferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  init(cfg: mut PauseConfig, owner: Address, guardian: Address)
+    requires owner != 0
+    requires guardian != 0
+    does
+      cfg.owner = owner
+      cfg.guardian = guardian
+      cfg.paused = false
+
+  action propose_owner(cfg: mut PauseConfig, next_owner: Address)
+    by cfg.owner
+    requires next_owner != 0
+    does
+      cfg.pending_owner = next_owner
+    emits OwnerProposed(next_owner)
+
+  action accept_owner(cfg: mut PauseConfig)
+    by cfg.pending_owner
+    requires cfg.pending_owner != 0
+    does
+      cfg.owner = cfg.pending_owner
+      cfg.pending_owner = 0
+    emits OwnerAccepted(caller)
+
+  action rotate_guardian(cfg: mut PauseConfig, new_guardian: Address)
+    by cfg.owner
+    requires new_guardian != 0
+    does
+      cfg.guardian = new_guardian
+    emits GuardianRotated(new_guardian)
+
+  action pause(cfg: mut PauseConfig)
+    by cfg.guardian
+    requires not cfg.paused
+    does
+      cfg.paused = true
+    emits Paused(caller)
+
+  action unpause(cfg: mut PauseConfig)
+    by cfg.owner
+    requires cfg.paused
+    does
+      cfg.paused = false
+    emits Unpaused(caller)
+
+  action transfer_when_live(cfg: PauseConfig, ledger: mut PauseLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Transferred(caller, recipient, amount)
+
+  view is_paused(cfg: PauseConfig) -> Bool
+    return cfg.paused

@@ -1,0 +1,105 @@
+import std::access
+
+contract AccessToken
+  version 1
+
+  entity RoleConfig
+    admin: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+
+  entity RoleRegistry
+    minters: Dict<Address, Bool>
+    blacklisted: Dict<Address, Bool>
+    frozen: Dict<Address, Bool>
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+
+  event MinterUpdated(account: indexed Address, enabled: Bool)
+  event BlacklistUpdated(account: indexed Address, blocked: Bool)
+  event FreezeUpdated(account: indexed Address, locked: Bool)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Transferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  init(cfg: mut RoleConfig, admin: Address)
+    requires admin != 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+
+  action add_minter(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.minters[account] = true
+    emits MinterUpdated(account, true)
+
+  action remove_minter(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.minters[account] = false
+    emits MinterUpdated(account, false)
+
+  action blacklist(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.blacklisted[account] = true
+    emits BlacklistUpdated(account, true)
+
+  action unblacklist(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.blacklisted[account] = false
+    emits BlacklistUpdated(account, false)
+
+  action freeze(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.frozen[account] = true
+    emits FreezeUpdated(account, true)
+
+  action unfreeze(cfg: RoleConfig, reg: mut RoleRegistry, account: Address)
+    by cfg.admin
+    requires account != 0
+    does
+      reg.frozen[account] = false
+    emits FreezeUpdated(account, false)
+
+  action role_mint(cfg: mut RoleConfig, reg: mut RoleRegistry, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires reg.minters[caller]
+    requires not reg.blacklisted[recipient]
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      reg.balances[recipient] = reg.balances[recipient] + amount
+    emits Minted(recipient, amount)
+
+  action safe_transfer(reg: mut RoleRegistry, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not reg.blacklisted[caller]
+    requires not reg.blacklisted[recipient]
+    requires not reg.frozen[caller]
+    requires not reg.frozen[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires reg.balances[caller] >= amount
+    does
+      reg.balances[caller] = reg.balances[caller] - amount
+      reg.balances[recipient] = reg.balances[recipient] + amount
+    emits Transferred(caller, recipient, amount)
+
+  view is_minter(reg: RoleRegistry, account: Address) -> Bool
+    return reg.minters[account]
+
+  view is_blacklisted(reg: RoleRegistry, account: Address) -> Bool
+    return reg.blacklisted[account]
+
+  view is_frozen(reg: RoleRegistry, account: Address) -> Bool
+    return reg.frozen[account]

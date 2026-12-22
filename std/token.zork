@@ -1,0 +1,27 @@
+contract StdToken
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Supply
+    authority: Address
+    total: Amount<u128, decimals: 6> = 0
+
+  invariant supply_non_negative
+    supply.total >= 0
+
+  action mint(supply: mut Supply, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by supply.authority
+    requires amount > 0
+    does
+      supply.total = supply.total + amount
+      mint amount to recipient
+
+  action transfer(sender: mut TokenBalance, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by sender.owner
+    requires amount > 0
+    requires sender.amount >= amount
+    does
+      transfer amount from sender to recipient

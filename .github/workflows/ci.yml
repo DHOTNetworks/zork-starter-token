@@ -1,0 +1,16 @@
+name: Zork Check & Build
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install zorkc
+        run: cargo install zorkc
+      - name: Check & Build Token Suite
+        run: |
+          for f in modules/*.zork token.zork; do
+            zorkc check "$f"
+            zorkc build "$f" --target evm -o out
+          done

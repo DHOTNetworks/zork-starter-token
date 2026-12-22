@@ -1,0 +1,82 @@
+import std::token
+
+contract BurnableToken
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity BurnConfig
+    admin: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+    total_burned: Amount<u128, decimals: 6> = 0
+
+  entity BurnLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    allowances: Dict<Address, Dict<Address, Amount<u128, decimals: 6>>>
+
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Burned(from: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Approved(owner: indexed Address, spender: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  invariant burned_non_negative
+    cfg.total_burned >= 0
+
+  init(cfg: mut BurnConfig, admin: Address)
+    requires admin != 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+      cfg.total_burned = 0
+
+  action mint(cfg: mut BurnConfig, ledger: mut BurnLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Minted(recipient, amount)
+
+  action approve(ledger: mut BurnLedger, spender: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires spender != 0
+    does
+      ledger.allowances[caller][spender] = amount
+    emits Approved(caller, spender, amount)
+
+  action burn(cfg: mut BurnConfig, ledger: mut BurnLedger, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires amount > 0
+    requires ledger.balances[caller] >= amount
+    requires cfg.total_supply >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      cfg.total_supply = cfg.total_supply - amount
+      cfg.total_burned = cfg.total_burned + amount
+    ensures cfg.total_supply <= old(cfg.total_supply)
+    emits Burned(caller, amount)
+
+  action burn_from(cfg: mut BurnConfig, ledger: mut BurnLedger, account: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires amount > 0
+    requires account != 0
+    requires ledger.allowances[account][caller] >= amount
+    requires ledger.balances[account] >= amount
+    requires cfg.total_supply >= amount
+    does
+      ledger.allowances[account][caller] = ledger.allowances[account][caller] - amount
+      ledger.balances[account] = ledger.balances[account] - amount
+      cfg.total_supply = cfg.total_supply - amount
+      cfg.total_burned = cfg.total_burned + amount
+    emits Burned(account, amount)
+
+  view get_total_burned(cfg: BurnConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_burned
+
+  view balance_of(ledger: BurnLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]

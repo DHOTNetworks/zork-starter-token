@@ -1,0 +1,31 @@
+contract StdAccess
+  version 1
+
+  entity AccessControl
+    owner: Address
+    pending_owner: Address
+    guardian: Address
+    paused: Bool = false
+
+  event OwnershipProposed(next_owner: Address)
+  event OwnershipAccepted(new_owner: Address)
+  event Paused(by: Address)
+
+  action propose_owner(ac: mut AccessControl, next_owner: Address)
+    by ac.owner
+    does
+      ac.pending_owner = next_owner
+    emits OwnershipProposed(next_owner)
+
+  action accept_owner(ac: mut AccessControl)
+    by ac.pending_owner
+    does
+      ac.owner = caller
+    emits OwnershipAccepted(caller)
+
+  action pause(ac: mut AccessControl)
+    by ac.guardian
+    requires not ac.paused
+    does
+      ac.paused = true
+    emits Paused(caller)

@@ -1,0 +1,43 @@
+contract StdDao
+  version 1
+  upgradeable by governance
+
+  role Guardian = config.guardian
+  role Governance = config.governance
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Config
+    guardian: Address
+    governance: Address
+    quorum: u128
+    timelock_delay: u64 = 172800
+    paused: Bool = false
+
+  entity Proposal
+    id: u64
+    amount: Amount<u128, decimals: 6>
+    votes_for: u128 = 0
+    executed: Bool = false
+
+  invariant quorum_non_negative
+    config.quorum >= 0
+
+  action vote(config: Config, proposal: mut Proposal, weight: u128)
+    by caller
+    requires not config.paused
+    requires not proposal.executed
+    requires weight > 0
+    does
+      proposal.votes_for = proposal.votes_for + weight
+
+  action execute_proposal(config: Config, proposal: mut Proposal, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.governance
+    requires not config.paused
+    requires not proposal.executed
+    requires proposal.votes_for >= config.quorum
+    does
+      proposal.executed = true
+      transfer proposal.amount from treasury to dest

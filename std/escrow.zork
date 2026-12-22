@@ -1,0 +1,23 @@
+contract StdEscrow
+  version 1
+
+  resource Deposit
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Deal
+    buyer: Address
+    seller: Address
+    amount: Amount<u128, decimals: 6>
+    released: Bool = false
+
+  invariant deal_amount_non_negative
+    deal.amount >= 0
+
+  action release(deal: mut Deal, escrow_vault: mut Deposit, seller_vault: mut Deposit)
+    by deal.buyer
+    requires not deal.released
+    requires escrow_vault.amount >= deal.amount
+    does
+      deal.released = true
+      transfer deal.amount from escrow_vault to seller_vault

@@ -1,0 +1,64 @@
+import std::token
+
+contract SnapshotToken
+  version 1
+
+  entity SnapConfig
+    admin: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+    current_snap: u64 = 0
+
+  entity SnapLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    snap_balances: Dict<u64, Dict<Address, Amount<u128, decimals: 6>>>
+    snap_supplies: Dict<u64, Amount<u128, decimals: 6>>
+
+  event SnapshotTaken(id: u64, supply: Amount<u128, decimals: 6>)
+  event BalanceSnapshotted(id: u64, account: indexed Address, balance: Amount<u128, decimals: 6>)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  init(cfg: mut SnapConfig, admin: Address)
+    requires admin != 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+      cfg.current_snap = 0
+
+  action mint(cfg: mut SnapConfig, ledger: mut SnapLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Minted(recipient, amount)
+
+  action take_snapshot(cfg: mut SnapConfig, ledger: mut SnapLedger)
+    by cfg.admin
+    does
+      let next_id = cfg.current_snap + 1
+      cfg.current_snap = next_id
+      ledger.snap_supplies[next_id] = cfg.total_supply
+    emits SnapshotTaken(cfg.current_snap, cfg.total_supply)
+
+  action record_balance_snapshot(cfg: SnapConfig, ledger: mut SnapLedger, account: Address)
+    by cfg.admin
+    requires cfg.current_snap > 0
+    requires account != 0
+    does
+      let sid = cfg.current_snap
+      let bal = ledger.balances[account]
+      ledger.snap_balances[sid][account] = bal
+    emits BalanceSnapshotted(cfg.current_snap, account, ledger.balances[account])
+
+  view current_snapshot_id(cfg: SnapConfig) -> u64
+    return cfg.current_snap
+
+  view get_supply_at(ledger: SnapLedger, snap_id: u64) -> Amount<u128, decimals: 6>
+    return ledger.snap_supplies[snap_id]
+
+  view get_balance_at(ledger: SnapLedger, snap_id: u64, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.snap_balances[snap_id][account]

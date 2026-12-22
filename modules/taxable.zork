@@ -1,0 +1,113 @@
+import std::math
+
+contract TaxableToken
+  version 1
+
+  entity TaxConfig
+    admin: Address
+    treasury: Address
+    transfer_fee_bps: u128 = 100
+    burn_fee_bps: u128 = 50
+    total_supply: Amount<u128, decimals: 6> = 0
+    total_fees_collected: Amount<u128, decimals: 6> = 0
+
+  entity TaxLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    exempt: Dict<Address, Bool>
+
+  event FeeUpdated(transfer_bps: u128, burn_bps: u128)
+  event TreasuryUpdated(new_treasury: Address)
+  event ExemptUpdated(account: indexed Address, exempt: Bool)
+  event TaxedTransfer(from: indexed Address, to: indexed Address, net: Amount<u128, decimals: 6>, fee: Amount<u128, decimals: 6>, burned: Amount<u128, decimals: 6>)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant transfer_fee_bounded
+    cfg.transfer_fee_bps <= 1000
+
+  invariant burn_fee_bounded
+    cfg.burn_fee_bps <= 500
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  init(cfg: mut TaxConfig, admin: Address, treasury: Address)
+    requires admin != 0
+    requires treasury != 0
+    does
+      cfg.admin = admin
+      cfg.treasury = treasury
+      cfg.transfer_fee_bps = 100
+      cfg.burn_fee_bps = 50
+      cfg.total_supply = 0
+      cfg.total_fees_collected = 0
+
+  helper calc_bps(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  action mint(cfg: mut TaxConfig, ledger: mut TaxLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Minted(recipient, amount)
+
+  action set_fees(cfg: mut TaxConfig, transfer_bps: u128, burn_bps: u128)
+    by cfg.admin
+    requires transfer_bps <= 1000
+    requires burn_bps <= 500
+    does
+      cfg.transfer_fee_bps = transfer_bps
+      cfg.burn_fee_bps = burn_bps
+    emits FeeUpdated(transfer_bps, burn_bps)
+
+  action set_treasury(cfg: mut TaxConfig, new_treasury: Address)
+    by cfg.admin
+    requires new_treasury != 0
+    does
+      cfg.treasury = new_treasury
+    emits TreasuryUpdated(new_treasury)
+
+  action set_exempt(cfg: TaxConfig, ledger: mut TaxLedger, account: Address, status: Bool)
+    by cfg.admin
+    requires account != 0
+    does
+      ledger.exempt[account] = status
+    emits ExemptUpdated(account, status)
+
+  action taxed_transfer(cfg: mut TaxConfig, ledger: mut TaxLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    requires cfg.total_supply >= calc_bps(amount, cfg.burn_fee_bps)
+    does
+      let fee = calc_bps(amount, cfg.transfer_fee_bps)
+      let burn_amt = calc_bps(amount, cfg.burn_fee_bps)
+      let after_fee = amount - fee
+      let net = after_fee - burn_amt
+      let treasury_addr = cfg.treasury
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + net
+      ledger.balances[treasury_addr] = ledger.balances[treasury_addr] + fee
+      cfg.total_supply = cfg.total_supply - burn_amt
+      cfg.total_fees_collected = cfg.total_fees_collected + fee
+    emits TaxedTransfer(caller, recipient, net, fee, burn_amt)
+
+  action exempt_transfer(cfg: TaxConfig, ledger: mut TaxLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires ledger.exempt[caller]
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits TaxedTransfer(caller, recipient, amount, 0, 0)
+
+  view balance_of(ledger: TaxLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]
+
+  view get_fees_collected(cfg: TaxConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_fees_collected

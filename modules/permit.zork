@@ -1,0 +1,47 @@
+import std::token
+
+contract PermitToken
+  version 1
+
+  entity PermitConfig
+    admin: Address
+    domain_version: u64 = 1
+
+  entity PermitLedger
+    allowances: Dict<Address, Dict<Address, Amount<u128, decimals: 6>>>
+    nonces: Dict<Address, u64>
+
+  event PermitApproved(owner: indexed Address, spender: indexed Address, value: Amount<u128, decimals: 6>, nonce: u64)
+  event NonceInvalidated(owner: indexed Address, new_nonce: u64)
+
+  init(cfg: mut PermitConfig, admin: Address, domain_version: u64)
+    requires admin != 0
+    requires domain_version > 0
+    does
+      cfg.admin = admin
+      cfg.domain_version = domain_version
+
+  action permit(ledger: mut PermitLedger, token_owner: Address, spender: Address, value: Amount<u128, decimals: 6>, expected_nonce: u64, deadline: u64)
+    by token_owner
+    requires token_owner != 0
+    requires spender != 0
+    requires deadline >= timestamp
+    requires ledger.nonces[token_owner] == expected_nonce
+    does
+      let next_nonce = expected_nonce + 1
+      ledger.nonces[token_owner] = next_nonce
+      ledger.allowances[token_owner][spender] = value
+    emits PermitApproved(token_owner, spender, value, next_nonce)
+
+  action invalidate_nonce(ledger: mut PermitLedger)
+    by caller
+    does
+      let next_nonce = ledger.nonces[caller] + 1
+      ledger.nonces[caller] = next_nonce
+    emits NonceInvalidated(caller, next_nonce)
+
+  view get_nonce(ledger: PermitLedger, account: Address) -> u64
+    return ledger.nonces[account]
+
+  view allowance_of(ledger: PermitLedger, owner_addr: Address, spender: Address) -> Amount<u128, decimals: 6>
+    return ledger.allowances[owner_addr][spender]

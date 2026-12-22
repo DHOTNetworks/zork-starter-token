@@ -1,0 +1,94 @@
+import std::token
+
+contract VotesToken
+  version 1
+
+  entity VotesConfig
+    admin: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+    total_delegated: Amount<u128, decimals: 6> = 0
+
+  entity VotesLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    delegates: Dict<Address, Address>
+    has_delegate: Dict<Address, Bool>
+    delegated_amount: Dict<Address, Amount<u128, decimals: 6>>
+    voting_power: Dict<Address, Amount<u128, decimals: 6>>
+
+  event DelegateChanged(delegator: indexed Address, delegatee: indexed Address, power: Amount<u128, decimals: 6>)
+  event VotesTransferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  invariant delegated_non_negative
+    cfg.total_delegated >= 0
+
+  init(cfg: mut VotesConfig, admin: Address)
+    requires admin != 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+      cfg.total_delegated = 0
+
+  action mint(cfg: mut VotesConfig, ledger: mut VotesLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    emits Minted(recipient, amount)
+
+  action delegate_votes(cfg: mut VotesConfig, ledger: mut VotesLedger, delegatee: Address)
+    by caller
+    requires delegatee != 0
+    requires not ledger.has_delegate[caller]
+    requires ledger.balances[caller] > 0
+    requires ledger.voting_power[caller] >= ledger.balances[caller]
+    does
+      let power = ledger.balances[caller]
+      ledger.delegates[caller] = delegatee
+      ledger.has_delegate[caller] = true
+      ledger.delegated_amount[caller] = power
+      ledger.voting_power[caller] = ledger.voting_power[caller] - power
+      ledger.voting_power[delegatee] = ledger.voting_power[delegatee] + power
+      cfg.total_delegated = cfg.total_delegated + power
+    emits DelegateChanged(caller, delegatee, power)
+
+  action undelegate_votes(cfg: mut VotesConfig, ledger: mut VotesLedger)
+    by caller
+    requires ledger.has_delegate[caller]
+    requires ledger.voting_power[ledger.delegates[caller]] >= ledger.delegated_amount[caller]
+    requires cfg.total_delegated >= ledger.delegated_amount[caller]
+    does
+      let prev = ledger.delegates[caller]
+      let power = ledger.delegated_amount[caller]
+      ledger.has_delegate[caller] = false
+      ledger.delegated_amount[caller] = 0
+      ledger.voting_power[prev] = ledger.voting_power[prev] - power
+      ledger.voting_power[caller] = ledger.voting_power[caller] + power
+      cfg.total_delegated = cfg.total_delegated - power
+    emits DelegateChanged(caller, caller, power)
+
+  action transfer_votes(ledger: mut VotesLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    requires ledger.balances[caller] - ledger.delegated_amount[caller] >= amount
+    requires ledger.voting_power[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[caller] = ledger.voting_power[caller] - amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    emits VotesTransferred(caller, recipient, amount)
+
+  view get_votes(ledger: VotesLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.voting_power[account]
+
+  view get_delegate(ledger: VotesLedger, account: Address) -> Address
+    return ledger.delegates[account]

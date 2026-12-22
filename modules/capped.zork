@@ -1,0 +1,63 @@
+import std::token
+
+contract CappedToken
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity CapConfig
+    admin: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+    max_supply: Amount<u128, decimals: 6> = 1000000
+
+  entity CapLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+
+  event CappedMinted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Transferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  invariant supply_capped
+    cfg.total_supply <= cfg.max_supply
+
+  init(cfg: mut CapConfig, admin: Address, max_supply: Amount<u128, decimals: 6>)
+    requires admin != 0
+    requires max_supply > 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+      cfg.max_supply = max_supply
+
+  action mint_capped(cfg: mut CapConfig, ledger: mut CapLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires recipient != 0
+    requires cfg.total_supply + amount <= cfg.max_supply
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    ensures cfg.total_supply <= cfg.max_supply
+    emits CappedMinted(recipient, amount)
+
+  action transfer_capped(ledger: mut CapLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Transferred(caller, recipient, amount)
+
+  view remaining_supply(cfg: CapConfig) -> Amount<u128, decimals: 6>
+    return cfg.max_supply - cfg.total_supply
+
+  view get_max_supply(cfg: CapConfig) -> Amount<u128, decimals: 6>
+    return cfg.max_supply
+
+  view balance_of(ledger: CapLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]

@@ -1,0 +1,589 @@
+import std::token
+import std::access
+import std::math
+import std::vesting
+
+import modules::erc20_core
+import modules::capped
+import modules::pausable
+import modules::burnable
+import modules::roles
+import modules::taxable
+import modules::snapshot
+import modules::votes
+import modules::permit
+import modules::timelock_vesting
+
+contract FullToken
+  version 1
+  upgradeable by owner
+
+  role Owner = cfg.owner
+  role Guardian = cfg.guardian
+
+  const MAX_TRANSFER_FEE_BPS: u128 = 1000
+  const MAX_BURN_FEE_BPS: u128 = 500
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity FullTokenConfig
+    owner: Address
+    pending_owner: Address
+    guardian: Address
+    treasury: Address
+    total_supply: Amount<u128, decimals: 6> = 0
+    max_supply: Amount<u128, decimals: 6> = 1000000000
+    total_burned: Amount<u128, decimals: 6> = 0
+    total_fees_collected: Amount<u128, decimals: 6> = 0
+    transfer_fee_bps: u128 = 100
+    burn_fee_bps: u128 = 50
+    current_snap: u64 = 0
+    paused: Bool = false
+
+  entity TokenLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    allowances: Dict<Address, Dict<Address, Amount<u128, decimals: 6>>>
+    nonces: Dict<Address, u64>
+    minters: Dict<Address, Bool>
+    blacklisted: Dict<Address, Bool>
+    frozen: Dict<Address, Bool>
+    exempt: Dict<Address, Bool>
+    delegates: Dict<Address, Address>
+    has_delegate: Dict<Address, Bool>
+    delegated_amount: Dict<Address, Amount<u128, decimals: 6>>
+    voting_power: Dict<Address, Amount<u128, decimals: 6>>
+    snap_balances: Dict<u64, Dict<Address, Amount<u128, decimals: 6>>>
+    snap_supplies: Dict<u64, Amount<u128, decimals: 6>>
+
+  entity VestingSchedule
+    beneficiary: Address
+    total_amount: Amount<u128, decimals: 6>
+    released: Amount<u128, decimals: 6> = 0
+    interval: u64 = 86400
+    last_claimed: u64 = 0
+    revoked: Bool = false
+
+  event OwnerProposed(next_owner: Address)
+  event OwnerAccepted(new_owner: Address)
+  event GuardianRotated(new_guardian: Address)
+  event Paused(by: Address)
+  event Unpaused(by: Address)
+  event MinterUpdated(account: indexed Address, enabled: Bool)
+  event BlacklistUpdated(account: indexed Address, blocked: Bool)
+  event FreezeUpdated(account: indexed Address, locked: Bool)
+  event ExemptUpdated(account: indexed Address, exempt: Bool)
+  event FeeUpdated(transfer_bps: u128, burn_bps: u128)
+  event TreasuryUpdated(new_treasury: Address)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Burned(from: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Transferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event TaxedTransfer(from: indexed Address, to: indexed Address, net: Amount<u128, decimals: 6>, fee: Amount<u128, decimals: 6>, burned: Amount<u128, decimals: 6>)
+  event Approved(owner: indexed Address, spender: indexed Address, amount: Amount<u128, decimals: 6>)
+  event PermitApproved(owner: indexed Address, spender: indexed Address, value: Amount<u128, decimals: 6>, nonce: u64)
+  event NonceInvalidated(owner: indexed Address, new_nonce: u64)
+  event SnapshotTaken(id: u64, supply: Amount<u128, decimals: 6>)
+  event BalanceSnapshotted(id: u64, account: indexed Address, balance: Amount<u128, decimals: 6>)
+  event DelegateChanged(delegator: indexed Address, delegatee: indexed Address, power: Amount<u128, decimals: 6>)
+  event VestingReleased(beneficiary: indexed Address, amount: Amount<u128, decimals: 6>)
+  event ScheduleRevoked(beneficiary: indexed Address)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  invariant supply_capped
+    cfg.total_supply <= cfg.max_supply
+
+  invariant transfer_fee_bounded
+    cfg.transfer_fee_bps <= 1000
+
+  invariant burn_fee_bounded
+    cfg.burn_fee_bps <= 500
+
+  init(cfg: mut FullTokenConfig, owner: Address, guardian: Address, treasury: Address, max_supply: Amount<u128, decimals: 6>)
+    requires owner != 0
+    requires guardian != 0
+    requires treasury != 0
+    requires max_supply > 0
+    does
+      cfg.owner = owner
+      cfg.guardian = guardian
+      cfg.treasury = treasury
+      cfg.max_supply = max_supply
+      cfg.total_supply = 0
+      cfg.total_burned = 0
+      cfg.total_fees_collected = 0
+      cfg.transfer_fee_bps = 100
+      cfg.burn_fee_bps = 50
+      cfg.current_snap = 0
+      cfg.paused = false
+
+  helper calc_bps(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  # --- Ownership & Pause (ERC20Pausable + 2-Step Access) ---
+
+  action propose_owner(cfg: mut FullTokenConfig, next_owner: Address)
+    by cfg.owner
+    requires next_owner != 0
+    does
+      cfg.pending_owner = next_owner
+    emits OwnerProposed(next_owner)
+
+  action accept_owner(cfg: mut FullTokenConfig)
+    by cfg.pending_owner
+    requires cfg.pending_owner != 0
+    does
+      cfg.owner = cfg.pending_owner
+      cfg.pending_owner = 0
+    emits OwnerAccepted(caller)
+
+  action rotate_guardian(cfg: mut FullTokenConfig, new_guardian: Address)
+    by cfg.owner
+    requires new_guardian != 0
+    does
+      cfg.guardian = new_guardian
+    emits GuardianRotated(new_guardian)
+
+  action pause(cfg: mut FullTokenConfig)
+    by cfg.guardian
+    requires not cfg.paused
+    does
+      cfg.paused = true
+    emits Paused(caller)
+
+  action unpause(cfg: mut FullTokenConfig)
+    by cfg.owner
+    requires cfg.paused
+    does
+      cfg.paused = false
+    emits Unpaused(caller)
+
+  # --- Role & Compliance Management ---
+
+  action add_minter(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.owner
+    requires account != 0
+    does
+      ledger.minters[account] = true
+    emits MinterUpdated(account, true)
+
+  action remove_minter(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.owner
+    requires account != 0
+    does
+      ledger.minters[account] = false
+    emits MinterUpdated(account, false)
+
+  action blacklist(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.guardian
+    requires account != 0
+    does
+      ledger.blacklisted[account] = true
+    emits BlacklistUpdated(account, true)
+
+  action unblacklist(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.owner
+    requires account != 0
+    does
+      ledger.blacklisted[account] = false
+    emits BlacklistUpdated(account, false)
+
+  action freeze(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.guardian
+    requires account != 0
+    does
+      ledger.frozen[account] = true
+    emits FreezeUpdated(account, true)
+
+  action unfreeze(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.owner
+    requires account != 0
+    does
+      ledger.frozen[account] = false
+    emits FreezeUpdated(account, false)
+
+  action set_exempt(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address, status: Bool)
+    by cfg.owner
+    requires account != 0
+    does
+      ledger.exempt[account] = status
+    emits ExemptUpdated(account, status)
+
+  action set_fees(cfg: mut FullTokenConfig, transfer_bps: u128, burn_bps: u128)
+    by cfg.owner
+    requires transfer_bps <= 1000
+    requires burn_bps <= 500
+    does
+      cfg.transfer_fee_bps = transfer_bps
+      cfg.burn_fee_bps = burn_bps
+    emits FeeUpdated(transfer_bps, burn_bps)
+
+  action set_treasury(cfg: mut FullTokenConfig, new_treasury: Address)
+    by cfg.owner
+    requires new_treasury != 0
+    does
+      cfg.treasury = new_treasury
+    emits TreasuryUpdated(new_treasury)
+
+  # --- Core ERC20 + Capped + Burnable ---
+
+  action mint(cfg: mut FullTokenConfig, ledger: mut TokenLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.owner
+    requires not cfg.paused
+    requires not ledger.blacklisted[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires cfg.total_supply + amount <= cfg.max_supply
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    ensures cfg.total_supply <= cfg.max_supply
+    emits Minted(recipient, amount)
+
+  action role_mint(cfg: mut FullTokenConfig, ledger: mut TokenLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires ledger.minters[caller]
+    requires not ledger.blacklisted[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires cfg.total_supply + amount <= cfg.max_supply
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    ensures cfg.total_supply <= cfg.max_supply
+    emits Minted(recipient, amount)
+
+  action burn(cfg: mut FullTokenConfig, ledger: mut TokenLedger, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires not ledger.blacklisted[caller]
+    requires not ledger.frozen[caller]
+    requires amount > 0
+    requires ledger.balances[caller] >= amount
+    requires ledger.balances[caller] - ledger.delegated_amount[caller] >= amount
+    requires ledger.voting_power[caller] >= amount
+    requires cfg.total_supply >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.voting_power[caller] = ledger.voting_power[caller] - amount
+      cfg.total_supply = cfg.total_supply - amount
+      cfg.total_burned = cfg.total_burned + amount
+    ensures cfg.total_supply <= old(cfg.total_supply)
+    emits Burned(caller, amount)
+
+  action burn_from(cfg: mut FullTokenConfig, ledger: mut TokenLedger, account: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires not ledger.blacklisted[account]
+    requires not ledger.frozen[account]
+    requires amount > 0
+    requires account != 0
+    requires ledger.allowances[account][caller] >= amount
+    requires ledger.balances[account] >= amount
+    requires ledger.balances[account] - ledger.delegated_amount[account] >= amount
+    requires ledger.voting_power[account] >= amount
+    requires cfg.total_supply >= amount
+    does
+      ledger.allowances[account][caller] = ledger.allowances[account][caller] - amount
+      ledger.balances[account] = ledger.balances[account] - amount
+      ledger.voting_power[account] = ledger.voting_power[account] - amount
+      cfg.total_supply = cfg.total_supply - amount
+      cfg.total_burned = cfg.total_burned + amount
+    emits Burned(account, amount)
+
+  action transfer(cfg: FullTokenConfig, ledger: mut TokenLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires not ledger.blacklisted[caller]
+    requires not ledger.blacklisted[recipient]
+    requires not ledger.frozen[caller]
+    requires not ledger.frozen[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    requires ledger.balances[caller] - ledger.delegated_amount[caller] >= amount
+    requires ledger.voting_power[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[caller] = ledger.voting_power[caller] - amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    emits Transferred(caller, recipient, amount)
+
+  action taxed_transfer(cfg: mut FullTokenConfig, ledger: mut TokenLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires not ledger.blacklisted[caller]
+    requires not ledger.blacklisted[recipient]
+    requires not ledger.frozen[caller]
+    requires not ledger.frozen[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    requires ledger.balances[caller] - ledger.delegated_amount[caller] >= amount
+    requires ledger.voting_power[caller] >= amount
+    requires cfg.total_supply >= calc_bps(amount, cfg.burn_fee_bps)
+    does
+      let fee = calc_bps(amount, cfg.transfer_fee_bps)
+      let burn_amt = calc_bps(amount, cfg.burn_fee_bps)
+      let after_fee = amount - fee
+      let net = after_fee - burn_amt
+      let treasury_addr = cfg.treasury
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + net
+      ledger.balances[treasury_addr] = ledger.balances[treasury_addr] + fee
+      ledger.voting_power[caller] = ledger.voting_power[caller] - amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + net
+      ledger.voting_power[treasury_addr] = ledger.voting_power[treasury_addr] + fee
+      cfg.total_supply = cfg.total_supply - burn_amt
+      cfg.total_burned = cfg.total_burned + burn_amt
+      cfg.total_fees_collected = cfg.total_fees_collected + fee
+    emits TaxedTransfer(caller, recipient, net, fee, burn_amt)
+
+  action exempt_transfer(cfg: FullTokenConfig, ledger: mut TokenLedger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires ledger.exempt[caller]
+    requires not ledger.blacklisted[caller]
+    requires not ledger.blacklisted[recipient]
+    requires not ledger.frozen[caller]
+    requires not ledger.frozen[recipient]
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    requires ledger.balances[caller] - ledger.delegated_amount[caller] >= amount
+    requires ledger.voting_power[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[caller] = ledger.voting_power[caller] - amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    emits TaxedTransfer(caller, recipient, amount, 0, 0)
+
+  action approve(cfg: FullTokenConfig, ledger: mut TokenLedger, spender: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires spender != 0
+    does
+      ledger.allowances[caller][spender] = amount
+    emits Approved(caller, spender, amount)
+
+  action increase_allowance(cfg: FullTokenConfig, ledger: mut TokenLedger, spender: Address, added: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires spender != 0
+    requires added > 0
+    does
+      ledger.allowances[caller][spender] = ledger.allowances[caller][spender] + added
+    emits Approved(caller, spender, ledger.allowances[caller][spender])
+
+  action decrease_allowance(cfg: FullTokenConfig, ledger: mut TokenLedger, spender: Address, subtracted: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires spender != 0
+    requires subtracted > 0
+    requires ledger.allowances[caller][spender] >= subtracted
+    does
+      ledger.allowances[caller][spender] = ledger.allowances[caller][spender] - subtracted
+    emits Approved(caller, spender, ledger.allowances[caller][spender])
+
+  action transfer_from(cfg: FullTokenConfig, ledger: mut TokenLedger, sender: Address, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires not ledger.blacklisted[sender]
+    requires not ledger.blacklisted[recipient]
+    requires not ledger.frozen[sender]
+    requires not ledger.frozen[recipient]
+    requires amount > 0
+    requires sender != 0
+    requires recipient != 0
+    requires ledger.allowances[sender][caller] >= amount
+    requires ledger.balances[sender] >= amount
+    requires ledger.balances[sender] - ledger.delegated_amount[sender] >= amount
+    requires ledger.voting_power[sender] >= amount
+    does
+      ledger.allowances[sender][caller] = ledger.allowances[sender][caller] - amount
+      ledger.balances[sender] = ledger.balances[sender] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      ledger.voting_power[sender] = ledger.voting_power[sender] - amount
+      ledger.voting_power[recipient] = ledger.voting_power[recipient] + amount
+    emits Transferred(sender, recipient, amount)
+
+  # --- EIP-2612 Permit & Nonce Replay Protection ---
+
+  action permit(cfg: FullTokenConfig, ledger: mut TokenLedger, token_owner: Address, spender: Address, value: Amount<u128, decimals: 6>, expected_nonce: u64, deadline: u64)
+    by token_owner
+    requires not cfg.paused
+    requires token_owner != 0
+    requires spender != 0
+    requires deadline >= timestamp
+    requires ledger.nonces[token_owner] == expected_nonce
+    does
+      let next_nonce = expected_nonce + 1
+      ledger.nonces[token_owner] = next_nonce
+      ledger.allowances[token_owner][spender] = value
+    emits PermitApproved(token_owner, spender, value, next_nonce)
+
+  action invalidate_nonce(cfg: FullTokenConfig, ledger: mut TokenLedger)
+    by caller
+    requires not cfg.paused
+    does
+      let next_nonce = ledger.nonces[caller] + 1
+      ledger.nonces[caller] = next_nonce
+    emits NonceInvalidated(caller, next_nonce)
+
+  # --- Snapshots (ERC20Snapshot) ---
+
+  action take_snapshot(cfg: mut FullTokenConfig, ledger: mut TokenLedger)
+    by cfg.owner
+    does
+      let next_id = cfg.current_snap + 1
+      cfg.current_snap = next_id
+      ledger.snap_supplies[next_id] = cfg.total_supply
+    emits SnapshotTaken(cfg.current_snap, cfg.total_supply)
+
+  action record_balance_snapshot(cfg: FullTokenConfig, ledger: mut TokenLedger, account: Address)
+    by cfg.owner
+    requires cfg.current_snap > 0
+    requires account != 0
+    does
+      let sid = cfg.current_snap
+      let bal = ledger.balances[account]
+      ledger.snap_balances[sid][account] = bal
+    emits BalanceSnapshotted(cfg.current_snap, account, ledger.balances[account])
+
+  # --- Governance Votes (ERC20Votes) ---
+
+  action delegate_votes(cfg: FullTokenConfig, ledger: mut TokenLedger, delegatee: Address)
+    by caller
+    requires not cfg.paused
+    requires delegatee != 0
+    requires not ledger.has_delegate[caller]
+    requires ledger.balances[caller] > 0
+    requires ledger.voting_power[caller] >= ledger.balances[caller]
+    does
+      let power = ledger.balances[caller]
+      ledger.delegates[caller] = delegatee
+      ledger.has_delegate[caller] = true
+      ledger.delegated_amount[caller] = power
+      ledger.voting_power[caller] = ledger.voting_power[caller] - power
+      ledger.voting_power[delegatee] = ledger.voting_power[delegatee] + power
+    emits DelegateChanged(caller, delegatee, power)
+
+  action undelegate_votes(cfg: FullTokenConfig, ledger: mut TokenLedger)
+    by caller
+    requires not cfg.paused
+    requires ledger.has_delegate[caller]
+    requires ledger.voting_power[ledger.delegates[caller]] >= ledger.delegated_amount[caller]
+    does
+      let prev = ledger.delegates[caller]
+      let power = ledger.delegated_amount[caller]
+      ledger.has_delegate[caller] = false
+      ledger.delegated_amount[caller] = 0
+      ledger.voting_power[prev] = ledger.voting_power[prev] - power
+      ledger.voting_power[caller] = ledger.voting_power[caller] + power
+    emits DelegateChanged(caller, caller, power)
+
+  # --- Vesting (Automated Release) ---
+
+  action set_vesting_schedule(cfg: FullTokenConfig, schedule: mut VestingSchedule, beneficiary: Address, total_amount: Amount<u128, decimals: 6>, interval: u64)
+    by cfg.owner
+    requires beneficiary != 0
+    requires total_amount > 0
+    requires total_amount >= schedule.released
+    requires interval > 0
+    does
+      schedule.beneficiary = beneficiary
+      schedule.total_amount = total_amount
+      schedule.interval = interval
+      schedule.revoked = false
+
+  action release_vested(cfg: FullTokenConfig, ledger: mut TokenLedger, schedule: mut VestingSchedule, amount: Amount<u128, decimals: 6>)
+    by anyone
+    automated every schedule.interval when not schedule.revoked
+    requires not cfg.paused
+    requires not schedule.revoked
+    requires schedule.beneficiary != 0
+    requires amount > 0
+    requires amount <= schedule.total_amount - schedule.released
+    requires ledger.balances[cfg.treasury] >= amount
+    requires ledger.balances[cfg.treasury] - ledger.delegated_amount[cfg.treasury] >= amount
+    requires ledger.voting_power[cfg.treasury] >= amount
+    does
+      let src = cfg.treasury
+      let dst = schedule.beneficiary
+      schedule.released = schedule.released + amount
+      schedule.last_claimed = timestamp
+      ledger.balances[src] = ledger.balances[src] - amount
+      ledger.balances[dst] = ledger.balances[dst] + amount
+      ledger.voting_power[src] = ledger.voting_power[src] - amount
+      ledger.voting_power[dst] = ledger.voting_power[dst] + amount
+    emits VestingReleased(schedule.beneficiary, amount)
+
+  action revoke_vesting(cfg: FullTokenConfig, schedule: mut VestingSchedule)
+    by cfg.owner
+    requires not schedule.revoked
+    does
+      schedule.revoked = true
+    emits ScheduleRevoked(schedule.beneficiary)
+
+  # --- Read-Only Views ---
+
+  view balance_of(ledger: TokenLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]
+
+  view allowance_of(ledger: TokenLedger, owner_addr: Address, spender: Address) -> Amount<u128, decimals: 6>
+    return ledger.allowances[owner_addr][spender]
+
+  view get_supply(cfg: FullTokenConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_supply
+
+  view get_max_supply(cfg: FullTokenConfig) -> Amount<u128, decimals: 6>
+    return cfg.max_supply
+
+  view get_burned(cfg: FullTokenConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_burned
+
+  view get_fees_collected(cfg: FullTokenConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_fees_collected
+
+  view get_nonce(ledger: TokenLedger, account: Address) -> u64
+    return ledger.nonces[account]
+
+  view get_votes(ledger: TokenLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.voting_power[account]
+
+  view get_delegate(ledger: TokenLedger, account: Address) -> Address
+    return ledger.delegates[account]
+
+  view get_delegated_amount(ledger: TokenLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.delegated_amount[account]
+
+  view get_vested_released(schedule: VestingSchedule) -> Amount<u128, decimals: 6>
+    return schedule.released
+
+  view get_snapshot_id(cfg: FullTokenConfig) -> u64
+    return cfg.current_snap
+
+  view get_supply_at(ledger: TokenLedger, snap_id: u64) -> Amount<u128, decimals: 6>
+    return ledger.snap_supplies[snap_id]
+
+  view get_balance_at(ledger: TokenLedger, snap_id: u64, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.snap_balances[snap_id][account]
+
+  view is_paused(cfg: FullTokenConfig) -> Bool
+    return cfg.paused
+
+  view is_blacklisted(ledger: TokenLedger, account: Address) -> Bool
+    return ledger.blacklisted[account]
+
+  view is_frozen(ledger: TokenLedger, account: Address) -> Bool
+    return ledger.frozen[account]
+
+  view is_minter(ledger: TokenLedger, account: Address) -> Bool
+    return ledger.minters[account]

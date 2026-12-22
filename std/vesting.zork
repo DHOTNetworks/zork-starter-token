@@ -1,0 +1,30 @@
+contract StdVesting
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity VestingSchedule
+    beneficiary: Address
+    total_amount: Amount<u128, decimals: 6>
+    released: Amount<u128, decimals: 6> = 0
+    cliff_ts: u64
+    interval: u64 = 2592000
+    last_claimed: u64 = 0
+
+  event Released(beneficiary: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant vesting_non_negative
+    vestingschedule.total_amount >= 0
+
+  action release(schedule: mut VestingSchedule, source: mut TokenBalance, dest: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by anyone
+    automated every schedule.interval when schedule.total_amount > schedule.released
+    requires amount > 0
+    requires source.amount >= amount
+    does
+      schedule.released = schedule.released + amount
+      schedule.last_claimed = schedule.last_claimed + schedule.interval
+      transfer amount from source to dest
+    emits Released(schedule.beneficiary, amount)

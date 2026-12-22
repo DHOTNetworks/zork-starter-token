@@ -1,0 +1,23 @@
+contract StdAutoPay
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Subscription
+    payer: Address
+    payee: Address
+    amount: Amount<u128, decimals: 6>
+    interval: u64 = 2592000
+    last_paid: u64 = 0
+    active: Bool = true
+
+  action charge(sub: mut Subscription, from_vault: mut TokenBalance, to_vault: mut TokenBalance)
+    by anyone
+    automated every sub.interval when sub.active
+    requires sub.active
+    requires from_vault.amount >= sub.amount
+    does
+      sub.last_paid = sub.last_paid + sub.interval
+      transfer sub.amount from from_vault to to_vault

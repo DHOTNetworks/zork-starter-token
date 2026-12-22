@@ -1,0 +1,93 @@
+import std::vesting
+
+contract VestingToken
+  version 1
+
+  entity VestingSchedule
+    admin: Address
+    beneficiary: Address
+    total_amount: Amount<u128, decimals: 6>
+    released: Amount<u128, decimals: 6> = 0
+    pool_balance: Amount<u128, decimals: 6> = 0
+    interval: u64 = 86400
+    last_claimed: u64 = 0
+    revoked: Bool = false
+
+  entity VestingLedger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+
+  event ScheduleCreated(beneficiary: indexed Address, total: Amount<u128, decimals: 6>, interval: u64)
+  event PoolFunded(amount: Amount<u128, decimals: 6>)
+  event VestedReleased(beneficiary: indexed Address, amount: Amount<u128, decimals: 6>)
+  event ScheduleRevoked(beneficiary: indexed Address)
+
+  invariant released_non_negative
+    schedule.released >= 0
+
+  invariant released_bounded
+    schedule.released <= schedule.total_amount
+
+  invariant pool_non_negative
+    schedule.pool_balance >= 0
+
+  init(schedule: mut VestingSchedule, admin: Address, beneficiary: Address, total_amount: Amount<u128, decimals: 6>, interval: u64)
+    requires admin != 0
+    requires beneficiary != 0
+    requires total_amount > 0
+    requires interval > 0
+    does
+      schedule.admin = admin
+      schedule.beneficiary = beneficiary
+      schedule.total_amount = total_amount
+      schedule.released = 0
+      schedule.pool_balance = 0
+      schedule.interval = interval
+      schedule.revoked = false
+
+  action set_schedule(schedule: mut VestingSchedule, beneficiary: Address, total_amount: Amount<u128, decimals: 6>, interval: u64)
+    by schedule.admin
+    requires beneficiary != 0
+    requires total_amount > 0
+    requires total_amount >= schedule.released
+    requires interval > 0
+    does
+      schedule.beneficiary = beneficiary
+      schedule.total_amount = total_amount
+      schedule.interval = interval
+      schedule.revoked = false
+    emits ScheduleCreated(beneficiary, total_amount, interval)
+
+  action fund_pool(schedule: mut VestingSchedule, amount: Amount<u128, decimals: 6>)
+    by schedule.admin
+    requires amount > 0
+    does
+      schedule.pool_balance = schedule.pool_balance + amount
+    emits PoolFunded(amount)
+
+  action release_vested(schedule: mut VestingSchedule, ledger: mut VestingLedger, amount: Amount<u128, decimals: 6>)
+    by anyone
+    automated every schedule.interval when not schedule.revoked
+    requires not schedule.revoked
+    requires amount > 0
+    requires amount <= schedule.total_amount - schedule.released
+    requires schedule.pool_balance >= amount
+    does
+      let dst = schedule.beneficiary
+      schedule.released = schedule.released + amount
+      schedule.pool_balance = schedule.pool_balance - amount
+      schedule.last_claimed = timestamp
+      ledger.balances[dst] = ledger.balances[dst] + amount
+    emits VestedReleased(schedule.beneficiary, amount)
+
+  action revoke_schedule(schedule: mut VestingSchedule)
+    by schedule.admin
+    requires not schedule.revoked
+    does
+      schedule.revoked = true
+    emits ScheduleRevoked(schedule.beneficiary)
+
+  view get_released(schedule: VestingSchedule) -> Amount<u128, decimals: 6>
+    return schedule.released
+
+  view balance_of(ledger: VestingLedger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]

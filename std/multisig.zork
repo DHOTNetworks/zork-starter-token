@@ -1,0 +1,39 @@
+contract StdMultisig
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity MultisigConfig
+    threshold: u64
+    owner_count: u64
+
+  entity TxProposal
+    id: u64
+    amount: Amount<u128, decimals: 6>
+    approvals: u64 = 0
+    executed: Bool = false
+
+  event Approved(id: u64, approver: Address)
+  event Executed(id: u64, amount: Amount<u128, decimals: 6>)
+
+  invariant threshold_positive
+    multisigconfig.threshold >= 1
+
+  action approve(proposal: mut TxProposal)
+    by caller
+    requires not proposal.executed
+    does
+      proposal.approvals = proposal.approvals + 1
+    emits Approved(proposal.id, caller)
+
+  action execute(config: MultisigConfig, proposal: mut TxProposal, vault: mut TokenBalance, dest: mut TokenBalance)
+    by caller
+    requires not proposal.executed
+    requires proposal.approvals >= config.threshold
+    requires vault.amount >= proposal.amount
+    does
+      proposal.executed = true
+      transfer proposal.amount from vault to dest
+    emits Executed(proposal.id, proposal.amount)

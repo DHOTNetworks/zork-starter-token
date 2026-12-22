@@ -1,0 +1,47 @@
+contract StdMath
+  version 2
+
+  entity MathState
+    result: u128 = 0
+
+  event MathComputed(op: String, result: u128)
+
+  invariant result_non_negative
+    mathstate.result >= 0
+
+  helper apply_bps(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  action checked_add(state: mut MathState, a: u128, b: u128) -> u128
+    by anyone
+    does
+      let r = a + b
+      state.result = r
+      return r
+    emits MathComputed("add", r)
+
+  action checked_sub(state: mut MathState, a: u128, b: u128) -> u128
+    by anyone
+    requires a >= b
+    does
+      let r = a - b
+      state.result = r
+      return r
+    emits MathComputed("sub", r)
+
+  action checked_mul(state: mut MathState, a: u128, b: u128) -> u128
+    by anyone
+    does
+      let r = a * b
+      state.result = r
+      return r
+    emits MathComputed("mul", r)
+
+  action checked_div(state: mut MathState, a: u128, b: u128) -> u128
+    by anyone
+    requires b > 0
+    does
+      let r = a / b
+      state.result = r
+      return r
+    emits MathComputed("div", r)
